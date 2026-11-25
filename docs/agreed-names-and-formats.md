@@ -6,6 +6,8 @@ What the web app side and the AWS side have agreed on: tables and fields, who wr
 
 **Scenario review fixes (17 Nov, AWS side):** (F1) no instant "lock still open" message: the reminder comes from the scheduled check only if the lock is still open after `LOCK_REMINDER_MINUTES`, and "thanks" only follows a reminder; (F2) no overstay message for a bike that already left (suspected theft); (F3) web app: Unlock / Force unlock on a lot whose bike is gone frees it directly; (F4) "claimed but not locked" reminder + officer flag. New field **`lot.lock_reminded_at`**.
 
+**No alerts before the lock is closed (25 Nov, AWS side):** after "Use this lot" the cyclist is still positioning and locking the bike, so while `taken` with `lock_closed = false`: tamper → stored with `notified = false`, no Telegram; `bike_left` → only `bike_present = false` (no tamper record, no Telegram). **`bike_left` is applied once:** if `bike_present` is already `false` it's dropped (log `bike_left_repeat_dropped`), and every `bike_left` write also checks `bike_present` is still true, so a repeated or parallel `bike_left` can't send a second 🚨. No new fields. Depends on the ESP32 sending `lock_opened` after the claim's `open`.
+
 **Tamper de-duplication (17 Nov, AWS side):** a burst of vibration = **one** tamper record and **one** Telegram. ESP32: threshold + 60 s cooldown (section 4). Cloud safety net: per-lot cooldown via new field **`lot.last_tamper_at`** (`TAMPER_COOLDOWN_SECONDS = 60`); repeats inside it are dropped (log only).
 
 **Lock-state enforcement (17 Nov, AWS side):** the solenoid lock gets a **feedback wire** (latch status). The ESP32 sends **`lock_closed` / `lock_opened`** state changes. A cyclist who takes their bike but leaves the lock open is **tied to the lot** (new status **`awaiting_lock`**, `users.pending_lock_lot_id`) and **can't claim another lot** until the lock is closed. New fields: `lot.lock_closed`, `lot.awaiting_lock_since`, `user.pending_lock_lot_id`. See section 3.
@@ -252,8 +254,9 @@ The lock is **power-to-open (fail-secure)**: unpowered = locked; the ESP32 pulse
 
 ### Other IR / sensor rules
 - `bike_arrived` → `bike_present = true`, `bike_present_since = now` (kept if already set). `bike_left` → `bike_present = false`, remove `bike_present_since`.
-- `bike_left` while `taken` (bike gone without an unlock) → **suspected theft**: tamper event on that lot + session, Telegram to the owner (recorded the same way as a tamper; see section 7).
-- Tamper while `releasing` → stored, **no alert** (the owner is unlocking). Tamper while `awaiting_lock` → stored, no session, no alert (the bike is gone).
+- `bike_left` while `taken` **with the lock open** → just `bike_present = false` (cyclist still positioning the bike; no record, no alert).
+- `bike_left` while `taken` **with the lock closed** (bike gone without an unlock) → **suspected theft**: tamper event on that lot + session, Telegram to the owner (recorded the same way as a tamper; see section 7).
+- Tamper while `taken` with the lock open → stored, **no alert** (the cyclist is still locking up). Tamper while `releasing` → stored, **no alert** (the owner is unlocking). Tamper while `awaiting_lock` → stored, no session, no alert (the bike is gone).
 - `lock_opened` / `lock_closed` always set `lot.lock_closed`; only `lock_closed` on an `awaiting_lock` lot changes the status.
 - IR flicker and lock-switch bounce are handled by the **ESP32's debounce**, not the cloud.
 
@@ -272,7 +275,7 @@ The lock is **power-to-open (fail-secure)**: unpowered = locked; the ESP32 pulse
 | **Unregistered bike** | lot `status = free`, `bike_present = true`, `bike_present_since` older than `UNREGISTERED_LIMIT_MINUTES` (demo `2`, deployment e.g. `1440`) | bike parked without using the system (the classic abandoned bike) |
 | **Left unlocked** | lot `status = awaiting_lock` and `awaiting_lock_since` older than `RELEASE_TIMEOUT_MINUTES` | cyclist rode off without closing the lock and hasn't come back (one Telegram reminder was sent; staff can close it) |
 | **Claimed but not locked** | lot `status = taken`, `bike_present = true`, `lock_closed = false`, and `lock_reminded_at` set | cyclist claimed the lot but never pushed the metal piece in: bike not secured (one Telegram nudge was sent) |
-| **Suspected theft** | lot `status = taken` and `bike_present = false` | bike left without an unlock (tamper record + Telegram already sent); resolved when the owner or an officer taps Unlock / Force unlock |
+| **Suspected theft** | lot `status = taken`, `bike_present = false` and `lock_closed` not `false` | bike left without an unlock (tamper record + Telegram already sent); resolved when the owner or an officer taps Unlock / Force unlock |
 
 Thresholds are web app settings (`.env`).
 
@@ -304,13 +307,13 @@ Diagrams: **`docs/cloud-logic.md`**.
 
 **`handle_event`**
 - `bike_arrived` → `bike_present = true`, `bike_present_since = now` (if not set).
-- `bike_left` → `bike_present = false`, remove `bike_present_since`; then by status: `releasing` + lock closed → `free` (remove `user_id`, `session_id`, `lock_reminded_at`); `releasing` + lock **open** → `awaiting_lock` (+ `awaiting_lock_since`, user `pending_lock_lot_id`, remove `lock_reminded_at`; **no Telegram yet**); `taken` → tamper event (`lot_id`, `session_id`) + Telegram (suspected theft); `free` / `awaiting_lock` → nothing more.
-- `tamper` → **cooldown first:** set `lot.last_tamper_at = now` only if it's missing or older than `TAMPER_COOLDOWN_SECONDS` (atomic conditional write, so parallel Lambda runs can't both pass). Inside the cooldown → **drop** (no row, no Telegram, log line `tamper_repeat_dropped`). Otherwise a new episode: write a tamper event with `lot_id`. `taken`: add `session_id`, Telegram to the owner (`lot.user_id`) if they have `telegram_chat_id`, set `notified`. `releasing`: add `session_id`, no alert. `free` / `awaiting_lock`: no `session_id`, no alert. (`notified = false` when no alert sent.)
+- `bike_left` → `bike_present = false`, remove `bike_present_since`; then by status: `releasing` + lock closed → `free` (remove `user_id`, `session_id`, `lock_reminded_at`); `releasing` + lock **open** → `awaiting_lock` (+ `awaiting_lock_since`, user `pending_lock_lot_id`, remove `lock_reminded_at`; **no Telegram yet**); `taken` + lock **open** → nothing more (cyclist still locking up); `taken` + lock closed → tamper event (`lot_id`, `session_id`) + Telegram (suspected theft); `free` / `awaiting_lock` → nothing more. **Repeat first:** if `bike_present` is already `false`, drop the event (log `bike_left_repeat_dropped`); every `bike_left` write also has the condition `bike_present` is true or missing, so of two parallel copies only one writes and alerts.
+- `tamper` → **cooldown first:** set `lot.last_tamper_at = now` only if it's missing or older than `TAMPER_COOLDOWN_SECONDS` (atomic conditional write, so parallel Lambda runs can't both pass). Inside the cooldown → **drop** (no row, no Telegram, log line `tamper_repeat_dropped`). Otherwise a new episode: write a tamper event with `lot_id`. `taken` + lock closed: add `session_id`, Telegram to the owner (`lot.user_id`) if they have `telegram_chat_id`, set `notified`. `taken` + lock **open**: add `session_id`, no alert (cyclist still locking up). `releasing`: add `session_id`, no alert. `free` / `awaiting_lock`: no `session_id`, no alert. (`notified = false` when no alert sent.)
 - `lock_closed` → `lock_closed = true`, remove `lock_reminded_at`; if `awaiting_lock` → `free` (remove `user_id`, `session_id`, `awaiting_lock_since`), remove the user's `pending_lock_lot_id`, Telegram "thanks" **only if a reminder had been sent**. `lock_opened` → `lock_closed = false`.
 - The `releasing` branch of `bike_left` is also conditional on the lock state it read, so a `lock_closed` arriving at the same moment can't wrongly tie the account.
 - Unknown lot or bad payload → log and ignore (writes use `attribute_exists`, so a wrong topic never creates a lot).
 - **Conditional writes:** each lot update includes `status = <status just read>`. If it fails (the web app changed the lot meanwhile), re-read and decide again (max 3 tries).
-- Telegram failure never blocks the DB write. DynamoDB errors raise → Lambda retries (up to 2); writes are safe to repeat (worst case: a duplicate tamper row).
+- Telegram failure never blocks the DB write. DynamoDB errors raise → Lambda retries (up to 2); writes are safe to repeat (worst case: a duplicate vibration tamper row; a repeated `bike_left` is dropped).
 
 **`check_overstay`** (EventBridge Scheduler; demo every 1 min, deployment every 15 min)
 - **Overstay:** query `open-sessions` (`is_open = "Y"`, `start_time` < now − `OVERSTAY_LIMIT_MINUTES`, all pages). Skip sessions whose lot has `bike_present = false` (suspected theft, already alerted). For each other: set `overstay_notified_at = now` **only if not set** (marks suspected abandoned even without Telegram; overlapping runs can't double-alert), then Telegram the owner if they have `telegram_chat_id`.

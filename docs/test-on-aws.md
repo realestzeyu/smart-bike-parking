@@ -142,7 +142,7 @@ Variant: `pub lock_closed` **before** `pub bike_left` → lot goes straight to `
 Optional, Lambda unit tests (no AWS):
 ```bash
 docker run --rm -e PYTHONDONTWRITEBYTECODE=1 -v "$PWD/lambdas:/w" -w /w python:3.12-slim-bookworm \
-  sh -c "pip install -q -r requirements-dev.txt && python -m pytest tests -q -p no:cacheprovider"   # 42 passed
+  sh -c "pip install -q -r requirements-dev.txt && python -m pytest tests -q -p no:cacheprovider"   # 46 passed
 ```
 
 ## Demo day: fresh data with one command

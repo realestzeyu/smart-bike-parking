@@ -6,6 +6,8 @@ Logic and diagrams: docs/cloud-logic.md. Field names: docs/agreed-names-and-form
 
 Lock state comes from the solenoid lock's feedback wire (lock_closed / lock_opened). A lot that has
 never reported it (no lock_closed field) is treated as closed, so lots without the wire behave as before.
+Alerts while 'taken' (tamper, bike left without an unlock) are only sent once the lock is closed: before
+that the cyclist is still positioning and locking the bike.
 """
 
 import os
@@ -22,6 +24,9 @@ VALID_TYPES = {"bike_arrived", "bike_left", "tamper", "lock_closed", "lock_opene
 # Lock counts as closed unless the lock has reported it open.
 LOCK_IS_CLOSED = Attr("lock_closed").not_exists() | Attr("lock_closed").eq(True)
 LOCK_IS_OPEN = Attr("lock_closed").eq(False)
+# bike_left is only applied once per departure: a repeat (QoS1 redelivery, or a parallel Lambda copy
+# that lost the race) finds bike_present already false and is dropped. Missing counts as present.
+BIKE_IS_PRESENT = Attr("bike_present").not_exists() | Attr("bike_present").eq(True)
 MAX_TRIES = 3  # re-reads after a conditional write fails (the web app changed the lot meanwhile)
 
 
@@ -160,6 +165,10 @@ def on_bike_arrived(item, status, when):
 
 
 def on_bike_left(item, status, when):
+    if item.get("bike_present") is False:
+        # Already recorded (repeat delivery or a parallel copy won): no second message.
+        return {"action": "bike_left_repeat_dropped"}
+
     if status == "releasing" and lock_is_closed(item):
         # Unlock confirmed and the lock is closed again: the owner is done.
         update_lot(
@@ -168,7 +177,7 @@ def on_bike_left(item, status, when):
             "SET #s = :free, bike_present = :f "
             "REMOVE bike_present_since, user_id, session_id, lock_reminded_at",
             {":free": "free", ":f": False},
-            extra_condition=LOCK_IS_CLOSED,
+            extra_condition=LOCK_IS_CLOSED & BIKE_IS_PRESENT,
         )
         return {"action": "freed"}
 
@@ -180,7 +189,7 @@ def on_bike_left(item, status, when):
             "SET #s = :await, bike_present = :f, awaiting_lock_since = :now "
             "REMOVE bike_present_since, lock_reminded_at",  # fresh reminder for this new situation
             {":await": "awaiting_lock", ":f": False, ":now": c.iso(when)},
-            extra_condition=LOCK_IS_OPEN,
+            extra_condition=LOCK_IS_OPEN & BIKE_IS_PRESENT,
         )
         set_pending_lock(item.get("user_id"), item["id"])
         # No Telegram here: many cyclists push the metal piece back in a few seconds after wheeling
@@ -189,12 +198,21 @@ def on_bike_left(item, status, when):
 
     if status == "awaiting_lock":
         # Already waiting for the lock; nothing else to change.
-        update_lot(item, "awaiting_lock", "SET bike_present = :f REMOVE bike_present_since", {":f": False})
+        update_lot(item, "awaiting_lock", "SET bike_present = :f REMOVE bike_present_since", {":f": False},
+                   extra_condition=BIKE_IS_PRESENT)
+        return {"action": "bike_absent"}
+
+    if status == "taken" and not lock_is_closed(item):
+        # Lock still open: the cyclist is still positioning / locking the bike. Just record it.
+        update_lot(item, "taken", "SET bike_present = :f REMOVE bike_present_since", {":f": False},
+                   extra_condition=LOCK_IS_OPEN & BIKE_IS_PRESENT)
         return {"action": "bike_absent"}
 
     if status == "taken":
-        # Bike gone without an unlock: suspected theft.
-        update_lot(item, "taken", "SET bike_present = :f REMOVE bike_present_since", {":f": False})
+        # Lock closed and bike gone without an unlock: suspected theft. The conditional write comes
+        # before the alert, so of two racing copies only the winner sends it.
+        update_lot(item, "taken", "SET bike_present = :f REMOVE bike_present_since", {":f": False},
+                   extra_condition=LOCK_IS_CLOSED & BIKE_IS_PRESENT)
         notified = c.alert_owner(
             item.get("user_id"), item["space_id"], item["id"],
             lambda label: (
@@ -206,7 +224,8 @@ def on_bike_left(item, status, when):
         return {"action": "suspected_theft", "notified": notified}
 
     # free
-    update_lot(item, "free", "SET bike_present = :f REMOVE bike_present_since", {":f": False})
+    update_lot(item, "free", "SET bike_present = :f REMOVE bike_present_since", {":f": False},
+               extra_condition=BIKE_IS_PRESENT)
     return {"action": "bike_absent"}
 
 
@@ -240,7 +259,7 @@ def on_tamper(item, status, when):
 
     session_id = item.get("session_id") if status in ("taken", "releasing") else None
 
-    if status == "taken":
+    if status == "taken" and lock_is_closed(item):
         notified = c.alert_owner(
             item.get("user_id"), item["space_id"], item["id"],
             lambda label: (
@@ -251,7 +270,8 @@ def on_tamper(item, status, when):
         put_tamper_event(item, when, session_id, notified)
         return {"action": "tamper_alert", "notified": notified}
 
-    # releasing: the owner is unlocking (expected vibration). free / awaiting_lock: no bike of theirs to protect.
+    # taken + lock open: the cyclist is still locking up. releasing: the owner is unlocking (expected
+    # vibration). free / awaiting_lock: no bike of theirs to protect.
     put_tamper_event(item, when, session_id, False)
     return {"action": "tamper_logged", "notified": False}
 

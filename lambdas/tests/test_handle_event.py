@@ -1,5 +1,7 @@
 """handle_event: one test per branch of docs/cloud-logic.md diagram 2, plus the unlock race (diagram 7)."""
 
+import pytest
+
 LOT_KEY = {"space_id": "space1", "id": "space1#lot1"}
 
 
@@ -307,3 +309,41 @@ def test_latency_is_logged_when_device_sends_ts(db, telegram, handle_event, caps
     put_lot(db)
     handle_event.lambda_handler(event("bike_arrived", ts=1), None)
     assert '"latency_ms"' in capsys.readouterr().out
+
+
+# ---------- no alerts before the lock is closed; bike_left only counted once ----------
+
+def test_tamper_while_taken_with_lock_open_is_logged_without_alert(db, telegram, handle_event):
+    """Cyclist is still locking up: shaking the bike is expected."""
+    put_lot(db, **TAKEN, lock_closed=False)
+    assert handle_event.lambda_handler(event("tamper"), None) == {"action": "tamper_logged", "notified": False}
+    [record] = tamper_events(db)
+    assert record["session_id"] == "sess-1" and record["notified"] is False
+    assert telegram.sent == []
+
+
+def test_bike_left_while_taken_with_lock_open_just_clears_presence(db, telegram, handle_event):
+    """Cyclist moves the bike out of the IR beam while positioning it."""
+    put_lot(db, **TAKEN, lock_closed=False)
+    assert handle_event.lambda_handler(event("bike_left"), None) == {"action": "bike_absent"}
+    lot = get_lot(db)
+    assert lot["status"] == "taken" and lot["bike_present"] is False and "bike_present_since" not in lot
+    assert tamper_events(db) == [] and telegram.sent == []
+
+
+def test_bike_left_twice_sends_one_theft_alert(db, telegram, handle_event):
+    put_lot(db, **TAKEN, lock_closed=True)
+    assert handle_event.lambda_handler(event("bike_left"), None)["action"] == "suspected_theft"
+    assert handle_event.lambda_handler(event("bike_left"), None) == {"action": "bike_left_repeat_dropped"}
+    assert len(tamper_events(db)) == 1 and len(telegram.sent) == 1
+
+
+def test_bike_left_race_loser_writes_nothing(db, telegram, handle_event):
+    """Two copies read bike_present = true; the other one wrote first, so our conditional write fails."""
+    put_lot(db, **TAKEN, lock_closed=True)
+    stale = get_lot(db)
+    db.Table("sbp-lots").update_item(Key=LOT_KEY, UpdateExpression="SET bike_present = :f",
+                                     ExpressionAttributeValues={":f": False})
+    with pytest.raises(handle_event.LotChanged):
+        handle_event.on_bike_left(stale, "taken", handle_event.c.now_utc())
+    assert tamper_events(db) == [] and telegram.sent == []

@@ -39,20 +39,23 @@ flowchart TD
 
     E -- bike_arrived --> F["bike_present = true<br/>bike_present_since = now (if not set)"]
 
-    E -- bike_left --> G{"lot status?"}
+    E -- bike_left --> GR{"bike_present already false?"}
+    GR -- "yes: repeat" --> GD["Drop: no write, no Telegram<br/>(log bike_left_repeat_dropped)"]
+    GR -- no --> G{"lot status?"}
     G -- "releasing + lock closed" --> G1["status = free, bike_present = false<br/>remove bike_present_since, user_id, session_id"]
     G -- "releasing + lock OPEN" --> G4["status = awaiting_lock, awaiting_lock_since = now<br/>keep user_id; user.pending_lock_lot_id = lot"]
     G4 --> T3["No message yet: check_overstay reminds<br/>only if still open after LOCK_REMINDER_MINUTES"]
-    G -- taken --> G2["bike_present = false, remove bike_present_since<br/>put tamper event: lot_id + session_id"]
+    G -- "taken + lock OPEN" --> G5["bike_present = false, remove bike_present_since<br/>no record, no alert (cyclist still locking up)"]
+    G -- "taken + lock closed" --> G2["bike_present = false, remove bike_present_since<br/>put tamper event: lot_id + session_id"]
     G2 --> T1["Telegram owner:<br/>bike left without unlock (suspected theft)"]
     G -- "free / awaiting_lock" --> G3["bike_present = false<br/>remove bike_present_since"]
 
     E -- tamper --> TC{"New episode?<br/>set last_tamper_at = now IF missing<br/>or older than TAMPER_COOLDOWN_SECONDS"}
     TC -- "no: repeat within cooldown" --> TD["Drop: no row, no Telegram<br/>(log tamper_repeat_dropped)"]
     TC -- yes --> H{"lot status?"}
-    H -- taken --> H1["put tamper event: lot_id + session_id"]
+    H -- "taken + lock closed" --> H1["put tamper event: lot_id + session_id"]
     H1 --> T2["Telegram owner:<br/>someone is tampering with your bike"]
-    H -- releasing --> H2["put tamper event: lot_id + session_id<br/>notified = false, no alert (owner unlocking)"]
+    H -- "releasing / taken + lock OPEN" --> H2["put tamper event: lot_id + session_id<br/>notified = false, no alert (owner unlocking / still locking up)"]
     H -- "free / awaiting_lock" --> H3["put tamper event: lot_id only<br/>notified = false, no alert (no bike of theirs)"]
 
     E -- lock_opened --> K1["lock_closed = false"]
@@ -61,9 +64,10 @@ flowchart TD
     K2 --> T4["Telegram 'lock closed, thanks'<br/>only if a reminder was sent"]
     K -- other --> K3["lock_closed = true<br/>(after a claim: bike confirmed locked)"]
 
-    G1 --> W{"Write condition<br/>status / lock state unchanged?"}
+    G1 --> W{"Write condition<br/>status / lock state unchanged,<br/>bike_present still true?"}
     G4 --> W
     G2 --> W
+    G5 --> W
     G3 --> W
     K2 --> W
     W -- "no: lot changed meanwhile" --> C
@@ -75,6 +79,7 @@ flowchart TD
     T4 --> L
     H2 --> L
     H3 --> L
+    GD --> L
     K1 --> L
     K3 --> L
     TD --> L
@@ -82,7 +87,7 @@ flowchart TD
 
 **Tamper de-duplication:** the ESP32 already sends at most one `tamper` per 60 s per lot (threshold + cooldown). The cloud repeats the rule as a safety net: the cooldown check is one atomic conditional write on the lot, so even 10 parallel Lambda runs for the same burst produce exactly **one** tamper row and **one** Telegram. Suspected theft (`bike_left` while `taken`) is not subject to the cooldown.
 
-Conditional writes: lot updates carry `ConditionExpression: status = :read_status AND attribute_exists(id)`; the two `releasing` branches of `bike_left` also check the lock state they read. A failed condition means the lot changed between our read and write (the owner just tapped Unlock, or the lock just closed), so we re-read and take the right branch. This prevents a false theft alert and a wrongly tied account. Max 3 tries, then log and stop.
+Conditional writes: lot updates carry `ConditionExpression: status = :read_status AND attribute_exists(id)`; the two `releasing` and two `taken` branches of `bike_left` also check the lock state they read, and every `bike_left` write checks `bike_present` is still true (or missing), so a repeated or parallel `bike_left` sends at most one theft alert. A failed condition means the lot changed between our read and write (the owner just tapped Unlock, or the lock just closed), so we re-read and take the right branch. This prevents a false theft alert and a wrongly tied account. Max 3 tries, then log and stop.
 
 ## 3. `check_overstay` (EventBridge Scheduler: every 1 min demo, 15 min deployment)
 
@@ -248,7 +253,7 @@ Start: lot `space1#lot1` `free`, `bike_present=false`, `lock_closed=true` (the c
 | `lambdas/handle_event/handler.py` | diagram 2 + the race retry (diagram 7) |
 | `lambdas/check_overstay/handler.py` | diagram 3 |
 | `lambdas/shared/sbp_common.py` | time, JSON logging, DynamoDB tables, Telegram helper (diagram 4); zipped into both Lambdas by `infra/lambdas.tf` |
-| `lambdas/tests/` | 42 unit tests (pytest + moto) |
+| `lambdas/tests/` | 46 unit tests (pytest + moto) |
 | `infra/test_data.sh` | test data + web-app stand-ins (`load`, `claim`, `unlock`, `show`, `reset`) |
 
 Run the unit tests (from `lambdas/`): `python -m venv .venv`, install `requirements-dev.txt`, then `python -m pytest tests -q`. See `infra/README.md` for the end-to-end test on AWS.
